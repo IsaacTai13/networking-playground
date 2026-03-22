@@ -2,67 +2,86 @@ package main
 
 import (
 	"bufio"
+	"flag"
 	"fmt"
 	"log"
 	"net"
 	"os"
 )
 
-const socketPath = "/tmp/isaac-demo.sock"
-
 func main() {
-	// Remove the old socket file if it already exists.
-	// Unix socket uses a file path, so restarting the server may fail
-	// if the old file is still there.
-	if err := os.RemoveAll(socketPath); err != nil {
-		log.Fatalf("failed to remove old socket file: %v", err)
+	// Choose communication mechanism:
+	// "unix" → local IPC (Unix domain socket)
+	// "tcp"  → network communication (TCP/IP stack)
+	network := flag.String("network", "unix", "network type: unix or tcp")
+
+	// Address meaning depends on network type:
+	// unix → file path (e.g., /tmp/demo.sock)
+	// tcp  → host:port (e.g., 127.0.0.1:8080)
+	address := flag.String("address", "/tmp/demo.sock", "address")
+	flag.Parse()
+
+	// Unix socket uses a file path as its "address".
+	// If the previous run crashed, the file may still exist,
+	// which would cause bind() to fail. So we clean it up first.
+	if *network == "unix" {
+		if err := os.RemoveAll(*address); err != nil {
+			log.Fatalf("failed to remove old socket file: %v", err)
+		}
 	}
 
-	// Create a Unix domain socket listener
-	listener, err := net.Listen("unix", socketPath)
+	// net.Listen() wraps:
+	// socket() + bind() + listen()
+	// This creates a listening socket managed by the OS kernel.
+	listener, err := net.Listen(*network, *address)
 	if err != nil {
-		log.Fatalf("failed to listen on unix socket: %v", err)
+		log.Fatalf("failed to listen: %v", err)
 	}
 	defer listener.Close()
 
-	fmt.Println("Server is listening on", socketPath)
+	fmt.Printf("Server listening on %s %s\n", *network, *address)
 
 	for {
-		// Accept a new client connection
-		conn, err := listener.Accept() // under the hood, a new connection socket is created
+		// Accept waits for a new incoming connection.
+		// Under the hood:
+		// - the kernel takes a connection from the accept queue
+		// - creates a new socket for that specific client
+		conn, err := listener.Accept()
 		if err != nil {
-			log.Printf("failed to accept connection: %v", err)
+			log.Printf("accept error: %v", err)
 			continue
 		}
 
-		// Handle each client in a separate goroutine.
-		go handleConnection(conn)
+		// Handle each client in its own goroutine.
+		// This prevents one slow client from blocking others.
+		go handleConn(conn)
 	}
 }
 
-func handleConnection(conn net.Conn) {
+func handleConn(conn net.Conn) {
 	defer conn.Close()
 
-	fmt.Println("Client connected:", conn.RemoteAddr())
-
+	// Wrap connection with a buffered reader for easier line-based reading.
 	reader := bufio.NewReader(conn)
 
-	// Read one line sent by the client
-	msg, err := reader.ReadString('\n')
-	if err != nil {
-		log.Printf("faild to read from client: %v", err)
-		return
+	for {
+		// ReadString blocks until data is available in the socket receive buffer.
+		// This corresponds to reading from kernel space into user space.
+		msg, err := reader.ReadString('\n')
+		if err != nil {
+			// Client likely closed connection or error occurred.
+			return
+		}
+
+		fmt.Printf("Received: %s", msg)
+
+		// Writing sends data to the kernel.
+		// The kernel then handles actual transmission:
+		// - TCP stack (if tcp)
+		// - direct memory transfer (if unix socket)
+		_, err = conn.Write([]byte("ack\n"))
+		if err != nil {
+			return
+		}
 	}
-
-	fmt.Printf("Received from client: %s", msg)
-
-	// Send a response back to the client
-	response := "Hello from server\n"
-	_, err = conn.Write([]byte(response))
-	if err != nil {
-		log.Printf("failed to write to client: %v", err)
-		return
-	}
-
-	fmt.Println("Response sent to client")
 }
